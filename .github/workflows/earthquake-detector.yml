@@ -1,0 +1,85 @@
+# Notify a webhook about new USGS M4.5+ earthquakes.
+# Runs every 5 minutes. The first run only records current event ids.
+# data/quake-seen.json is committed only when the seen list changes.
+
+name: Earthquake detector
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      test_event_id:
+        description: "Optional USGS event id. Sends that one event from the detail feed and ignores seen state."
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: earthquake-detector
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Require webhook secrets
+        env:
+          QUAKE_WEBHOOK_URL: ${{ secrets.QUAKE_WEBHOOK_URL }}
+          QUAKE_WEBHOOK_SECRET: ${{ secrets.QUAKE_WEBHOOK_SECRET }}
+        run: |
+          set -euo pipefail
+          missing=0
+          if [ -z "${QUAKE_WEBHOOK_URL}" ]; then
+            echo "::error::Repository secret QUAKE_WEBHOOK_URL is missing. Add it under Settings → Secrets and variables → Actions."
+            missing=1
+          fi
+          if [ -z "${QUAKE_WEBHOOK_SECRET}" ]; then
+            echo "::error::Repository secret QUAKE_WEBHOOK_SECRET is missing. Add it under Settings → Secrets and variables → Actions."
+            missing=1
+          fi
+          if [ "${missing}" -ne 0 ]; then
+            echo "Refusing to run. Secret values are not printed."
+            exit 1
+          fi
+
+      - name: Notify new earthquakes
+        id: notify
+        env:
+          QUAKE_WEBHOOK_URL: ${{ secrets.QUAKE_WEBHOOK_URL }}
+          QUAKE_WEBHOOK_SECRET: ${{ secrets.QUAKE_WEBHOOK_SECRET }}
+          QUAKE_TEST_EVENT_ID: ${{ github.event.inputs.test_event_id }}
+          PYTHONUNBUFFERED: "1"
+        run: python3 scripts/quake_notify.py
+
+      - name: Commit seen ids when the list changes
+        if: ${{ !cancelled() && (steps.notify.outcome == 'success' || steps.notify.outcome == 'failure') }}
+        run: |
+          set -euo pipefail
+          if [ ! -f data/quake-seen.json ]; then
+            echo "No seen-id file to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- data/quake-seen.json
+          if git diff --cached --quiet; then
+            echo "Seen list unchanged; skipping commit."
+            exit 0
+          fi
+          git commit -m "chore: update earthquake seen ids"
+          if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+            echo "Pushed updated seen ids."
+          else
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
